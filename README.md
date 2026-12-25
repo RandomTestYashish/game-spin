@@ -280,3 +280,13 @@ leaderboard settings, refuses the live leaderboard project and anything but a pu
 and stays off when either is missing.
 
 A match lasts at most 30 minutes of play, and once one player is done the other has 3 minutes to finish (`mp_match_secs()` and `mp_grace_secs()` in `002_multiplayer.sql`); then that game ends at its last verified score, so nobody can hold a match open. The game shows the clock in the last 5 minutes and through the grace.
+
+## Spin (branch `spin`, experimental)
+
+A single-player tennis point against a rival, opened from the SPIN card on the landing. The rival plays a HIGH, FAST or
+LOW ball; move to the ring and tap **Flat**, **Slice** or **Loop** as it closes (keys 1, 2, 3 on a keyboard). Timing,
+the right shot for the ball, and landing it away from the rival all score. Win the game to 40 to meet a quicker rival.
+
+- `js/spin.js` holds the rules (no DOM), `js/spinview.js` the drawing, screens and input; `js/main.js` only has hooks.
+- The best score is kept on the device under `the-court.spin`. The main save and the online leaderboard are not touched.
+- Tests: `python tests/spin_test.py [folder] [rules|phone|keys]`.

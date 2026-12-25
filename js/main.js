@@ -12,6 +12,7 @@ import { ui, beginUI, region, hitTest, pill, ghost, card, tile, cardArt, roundBt
 import { AudioSys, COURT_TRACKS, RUSH_TEMPO } from './audio.js';
 import { haptics } from './haptics.js';
 import { setupMultiplayer, openMultiplayer, bootMultiplayer, tickMultiplayer, drawOpponentHUD, onRunEnd, onCourtCleared, onPlayStarted, onPause, applyBroken, typing, typeChar, submitName, leaveMatch, openFriendsBoard, friendsOn, MP_SCREENS, MP_SCREEN_NAMES, mp } from './multiplayer.js';
+import { setupSpin, startSpin, pauseSpin, tickSpin, drawSpin, spinLive, spinPointerDown, spinPointerMove, spinPointerUp, spinKey, spin, SPIN_SCREENS, SPIN_NAMES } from './spinview.js';
 import { Save, BOARD_SIZE, cleanName } from './save.js';
 import { onlineEnabled } from './config.js';
 import { fetchTopScores, submitScore, nameTaken } from './remote.js';
@@ -31,10 +32,12 @@ const debug = new URLSearchParams(location.search).has('debug');
 
 const CAM = { loading: 0, title: 0, intro: 0.14, courts: 0.38, tools: 0.5, countdown: 1, play: 1, paused: 1, complete: 0.82, name: 0.82, scores: 0.55 };
 for (const n of MP_SCREEN_NAMES) CAM[n] = 0.55; // multiplayer menus sit like the leaderboard
+for (const n of SPIN_NAMES) CAM[n] = 1;
 // On short phones (a browser's bars take the height) the landing lifts its
 // horizon: the logo rises and the brick pyramid and the buttons get room.
 const camFor = (name) => (name === 'title' && W < 400 && H < 440 ? (H < 380 ? 0.48 : 0.32) : CAM[name]);
-const GAME_SCREENS = new Set(['countdown', 'play', 'paused', 'complete', 'name']);
+const GAME_SCREENS = new Set(['countdown', 'play', 'paused', 'complete', 'name', ...SPIN_NAMES]);
+const SPIN_SET = new Set(SPIN_NAMES);
 const PER_PAGE = 20;
 const KEYS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-';
 const DIGITS = '1234567890';
@@ -577,6 +580,7 @@ function typeKey(ch) {
 }
 
 function pause() {
+  pauseSpin();
   if (S.screen === 'play' && !S.leaving && !S.ending) go('paused');
 }
 
@@ -621,7 +625,7 @@ function chooseTheme(choice) {
 // Menus play Stage Select; the courts take turns through five pump-up tracks
 // so the music changes every court; every Black Court plays Boss Fight.
 function musicFor(look) {
-  const inGame = GAME_SCREENS.has(S.screen) && S.game;
+  const inGame = GAME_SCREENS.has(S.screen) && (S.game || SPIN_SET.has(S.screen));
   if (!inGame) return 'select';
   if (look.isBlackCourt) return 'boss';
   return COURT_TRACKS[S.level % COURT_TRACKS.length];
@@ -706,8 +710,10 @@ function update(dt) {
 
   // Camera truck: follows the paddle in play, idles gently in the menus.
   const inPlay = g && (S.screen === 'play' || S.screen === 'countdown');
-  const want = inPlay ? (g.paddle.x - 100) * 0.22 : Math.sin(S.time * 0.25) * 7;
+  const want = inPlay ? (g.paddle.x - 100) * 0.22 : S.screen === 'spin' && spin.game ? (spin.game.player.x - 100) * 0.12 : Math.sin(S.time * 0.25) * 7;
   S.shift += (want - S.shift) * Math.min(1, dt * 3);
+  S.spinVis = step(S.spinVis || 0, SPIN_SET.has(S.screen), 4);
+  tickSpin(dt);
   if (!g) return;
 
   const frozen = S.overlay || S.screen === 'paused' || S.next === 'paused';
@@ -881,7 +887,8 @@ const PYRAMID = [
 ];
 
 function drawPyramid(vis) {
-  const base = P.wb + 46;
+  // On tall phones the bricks stand just clear of the cards under them.
+  const base = W < 400 && H >= 440 ? Math.min(P.wb + 46, titleLayout().a.y - 3) : P.wb + 46;
   drawShadow(W / 2, base + 1, 50, 4, 0.3 * vis);
   let i = 0;
   PYRAMID.forEach((row, r) => {
@@ -1049,6 +1056,7 @@ function infoBox(x, y, w, online, tabs, min = 0) {
 
 const SCREENS = {
   ...MP_SCREENS,
+  ...SPIN_SCREENS,
   loading(k) {
     // The landing's own logo in the landing's place (so the landing simply
     // grows its cards under it), a bar that fills while the game gets ready
@@ -1098,13 +1106,14 @@ const SCREENS = {
       rect(sx - arm, sy, arm * 2 + 1, 1, '#ffffff');
       rect(sx, sy - arm, 1, arm * 2 + 1, '#ffffff');
     }
-    // Two ways in, as cards: The Rally (solo, as always) and Multiplayer; under
+    // Three ways in, as cards: The Rally (solo, as always), Multiplayer and Spin; under
     // them Courts, Scores, Theme and Sound. Wide screens set the cards side by side;
     // short ones bring everything up over the brick pyramid.
     const L = titleLayout();
     const lift = Math.round((1 - k) * 8);
     card('play', 'THE RALLY', null, L.a.x, L.a.y + lift, L.cw, L.ch, play, { t: S.time, art: cardArt.ball });
     card('multiplayer', 'MULTIPLAYER', null, L.b.x, L.b.y + lift, L.cw, L.ch, openMultiplayer, { style: 'dark', t: S.time + 1.2, art: cardArt.rackets });
+    card('spin', 'SPIN', null, L.c.x, L.c.y + lift, L.cw, L.ch, () => startSpin(), { style: 'dark', t: S.time + 2, art: cardArt.court });
     const bw = L.bw;
     const scores = () => {
       S.board = { rank: -1, fromRun: false };
@@ -2078,28 +2087,29 @@ function titleLayout() {
   const wide = W >= 400;
   const tall = H >= 440;
   const sig = sigBox();
-  const ch = tall ? 32 : wide ? 32 : 28;
-  const gap = tall ? 8 : 6;
-  const rowGap = tall ? 8 : 7;
+  const ch = wide ? 32 : tall ? 25 : 20;
+  const gap = 4;
+  const rowGap = tall ? 6 : 5;
   if (wide) {
-    const cw = Math.min(206, Math.floor((W - 48) / 2));
-    const x = Math.round((W - cw * 2 - 8) / 2);
-    const bw = Math.min(84, Math.floor((cw * 2 + 8 - 15) / 4));
+    const cw = Math.min(170, Math.floor((W - 48) / 3));
+    const x = Math.round((W - cw * 3 - 16) / 2);
+    const bw = Math.min(84, Math.floor((cw * 3 + 16 - 15) / 4));
     const rx = Math.round(W / 2 - (bw * 4 + 15) / 2);
     const clear = rx + bw * 4 + 15 < sig.x - 4; // the row passes left of the signature
     const limit = (clear ? H - 6 : sig.y - 4) - (ch + 4 + rowGap + 19);
     const top = Math.max(P.wb + 6, Math.min(P.wb + 40 + Math.round(H * 0.04), limit));
-    return { cw, ch, bw, a: { x, y: top }, b: { x: x + cw + 8, y: top }, row: { x: rx, y: top + ch + 4 + rowGap } };
+    return { cw, ch, bw, a: { x, y: top }, b: { x: x + cw + 8, y: top }, c: { x: x + (cw + 8) * 2, y: top }, row: { x: rx, y: top + ch + 4 + rowGap } };
   }
   const cw = Math.min(208, W - 24);
   const x = Math.round((W - cw) / 2);
   const bw = Math.floor((cw - 15) / 4);
   const tiles = tall; // room for icon-over-label tiles
   const rh = tiles ? 28 : 17;
-  const total = (ch + 4) * 2 + gap + rowGap + rh + 2;
-  const limit = sig.y - (tall ? 10 : 4) - total;
+  const each = ch + 4 + gap;
+  const total = each * 3 - gap + rowGap + rh + 2;
+  const limit = sig.y - (tall ? 6 : 4) - total;
   const top = Math.max(P.wb + 4, Math.min(P.wb + 46 + Math.round(H * 0.04), limit));
-  return { cw, ch, bw, tiles, rh, a: { x, y: top }, b: { x, y: top + ch + 4 + gap }, row: { x, y: top + (ch + 4) * 2 + gap + rowGap } };
+  return { cw, ch, bw, tiles, rh, a: { x, y: top }, b: { x, y: top + each }, c: { x, y: top + each * 2 }, row: { x, y: top + each * 3 - gap + rowGap } };
 }
 
 function drawSignature(k) {
@@ -2177,7 +2187,8 @@ function draw() {
   // and every cheer; quiet off the court.
   const g1 = S.game;
   const live = g1 && S.screen === 'play' && (g1.state === 'play' || g1.state === 'serve');
-  audio.crowdBed(live ? Math.min(1, 0.15 + (g1.combo || 0) / 12 + (g1.rush ? 0.35 : 0) + P.hype * 0.5) : 0);
+  const spinning = spinLive() && spin.game;
+  audio.crowdBed(spinning ? Math.min(1, 0.15 + spinning.hits / 10 + P.hype * 0.5) : live ? Math.min(1, 0.15 + (g1.combo || 0) / 12 + (g1.rush ? 0.35 : 0) + P.hype * 0.5) : 0);
   P.clap = crowdMood('clap');
   P.groan = crowdMood('groan');
   P.pops = GAME_SCREENS.has(S.screen) ? (S.pops || []).filter((q) => S.time - q.at < POP_LEN).map((q) => ({ x: q.x, y: q.y, k: q.k * (1 - (S.time - q.at) / POP_LEN) })) : [];
@@ -2185,7 +2196,7 @@ function draw() {
   // A quiet stretch of play: the crowd starts a wave of its own.
   if (S.screen === 'play' && S.game && S.game.state === 'play' && S.time - ((S.wave && S.wave.at) ?? S.playSince ?? S.time) > WAVE_EVERY) startWave();
   if (S.screen !== 'play') S.playSince = S.time;
-  audio.setCrowd(GAME_SCREENS.has(S.screen) && !!S.game);
+  audio.setCrowd(GAME_SCREENS.has(S.screen) && (!!S.game || SPIN_SET.has(S.screen)));
   say(ARIA);
   const look = courtTheme();
   setTheme(look);
@@ -2202,6 +2213,8 @@ function draw() {
   drawScene(S.time);
 
   if (S.titleVis > 0.01) drawPyramid(S.titleVis);
+
+  if (S.spinVis > 0.01 && SPIN_SET.has(S.screen)) drawSpin(S.spinVis);
 
   if (g && S.gameVis > 0.01) {
     if (S.gameVis >= 1) {
@@ -2236,7 +2249,7 @@ function draw() {
     ui.live = k > 0.9 && S.overlayT <= 0;
     // The pause menu folds away while a popup opened from it is up, so the
     // two panels never show one through the other.
-    SCREENS[S.screen](S.screen === 'paused' ? k * (1 - easeOut(S.overlayT)) : k);
+    SCREENS[S.screen](S.screen === 'paused' || S.screen === 'spinpaused' ? k * (1 - easeOut(S.overlayT)) : k);
   }
   ui.live = true;
 
@@ -2267,8 +2280,11 @@ canvas.addEventListener('pointerdown', (e) => {
   S.touch = e.pointerType !== 'mouse';
   const p = toLogical(e);
   const r = hitTest(p.x, p.y);
-  ptr = { id: e.pointerId, x: p.x, moved: 0, t: S.time, region: r ? r.id : null };
-  if (r) {
+  if (r || !spinLive()) ptr = { id: e.pointerId, x: p.x, moved: 0, t: S.time, region: r ? r.id : null };
+  if (!r && spinPointerDown(p, e.pointerId, e.pointerType === 'mouse')) {
+    // Spin follows its own pointers, so one thumb steers while the other taps.
+    // (ptr is left alone: a second finger must not take over a held button.)
+  } else if (r) {
     ui.pressed = r.id;
     dragFresh = true;
     if (r.drag) r.drag(p.x, p.y);
@@ -2298,6 +2314,7 @@ canvas.addEventListener('pointermove', (e) => {
   ui.hover = e.pointerType === 'mouse' && r ? r.id : null;
   canvas.style.cursor = ui.hover ? 'pointer' : '';
   canvas.style.cursor = ui.hover ? 'pointer' : 'default';
+  if (spinPointerMove(p, e.pointerId, e.pointerType === 'mouse')) return;
   if (ptr && ptr.region) {
     const held = ui.regions.find((q) => q.id === ptr.region);
     if (held && held.drag) held.drag(p.x, p.y);
@@ -2320,6 +2337,7 @@ function release(e, cancelled) {
   // Phones only allow sound to start when a touch ENDS, not when it begins,
   // so the audio is unlocked here as well as on pointerdown.
   if (!cancelled) audio.unlock();
+  spinPointerUp(e.pointerId, cancelled);
   if (!ptr) return;
   const p = toLogical(e);
   if (ptr.region) {
@@ -2384,6 +2402,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (!e.repeat && spinKey(k)) return e.preventDefault();
   if (k === 'arrowleft' || k === 'a') S.left = true;
   else if (k === 'arrowright' || k === 'd') S.right = true;
   else if (k === ' ' || k === 'enter' || k === 'arrowup') {
@@ -2475,7 +2494,9 @@ function startMatchGame(levelIndex, { lives, score }, broken, wait) {
 }
 
 setupMultiplayer({ S, go, audio, haptics, track, save, courtTheme, startMatchGame, playSolo: () => play() });
+setupSpin({ S, go, audio, haptics, crowdCheer, crowdReact, openSound, openTheme });
 if (debug) window.__mp = mp;
+if (debug) window.__spin = { spin, startSpin };
 
 async function boot() {
   resize();
