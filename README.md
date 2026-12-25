@@ -284,8 +284,9 @@ A match lasts at most 30 minutes of play, and once one player is done the other 
 ## Spin (branch `spin`, experimental)
 
 A single-player tennis point against a rival, opened from the SPIN card on the landing. The rival plays a HIGH, FAST or
-LOW ball; move to the ring and tap **Flat**, **Slice** or **Loop** as it closes (keys 1, 2, 3 on a keyboard). Timing,
-the right shot for the ball, and landing it away from the rival all score. Win the game to 40 to meet a quicker rival.
+LOW ball, which stops in the air until you pick **Flat**, **Slice** or **Loop**. It then comes on slowly: tap **Left**,
+**Middle** or **Right** while it is in the gold to hit it there (keys 1, 2, 3 for both). The player runs by themselves.
+Every point that ends says why and waits for a tap. Win the game to 40 to meet a slightly quicker rival.
 
 - `js/spin.js` holds the rules (no DOM), `js/spinview.js` the drawing, screens and input; `js/main.js` only has hooks.
 - The best score is kept on the device under `the-court.spin`. The main save and the online leaderboard are not touched.

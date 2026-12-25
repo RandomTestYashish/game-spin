@@ -2,9 +2,9 @@
 // the HUD, the screens and the input. The rules are in js/spin.js.
 
 import { W, H, K, ctx, PAL, rect, rrect, disc, text, textWidth as textW, serif, serifW, trap, clamp, easeOut } from './gfx.js';
-import { proj, unprojX, drawBall, drawShadow } from './scene.js';
+import { proj, drawBall, drawShadow } from './scene.js';
 import { ui, pill, ghost, iconBtn, panel, roundBtn } from './ui.js';
-import { SpinGame, SHOTS, NET_Y, NET_H, HIT_Y, LAND_Y, RIVAL_Y, REACH, OPEN_GAP, EARLY, ANSWER, tennis } from './spin.js';
+import { SpinGame, SHOTS, SIDES, SIDE_X, NET_Y, NET_H, HIT_Y, LAND_Y, RIVAL_Y, EARLY, LATE, ANSWER, tennis } from './spin.js';
 import { WW } from './game.js';
 
 export const SPIN_NAMES = ['spin', 'spinpaused', 'spinover'];
@@ -19,8 +19,8 @@ let g = null;
 let hold = 0; // a breath before play picks up again after a pause
 let best = 0;
 let newBest = false;
-let steer = null; // the pointer steering the player
-let pressed = {}; // shot -> when it was last pressed, for the button's dip
+let pressed = []; // when each of the three buttons was last pressed
+let soonAt = -9; // when a tap last came too soon
 
 export const spin = { get game() { return g; }, get best() { return best; } };
 export const spinLive = () => host && host.S.screen === 'spin' && !host.S.leaving && !host.S.overlay && !!g;
@@ -42,7 +42,6 @@ export function startSpin(carry) {
   S.game = null; // a court still fading out behind the menus
   S.cheer = null;
   g = new SpinGame(onEvent, Math.random, carry || {});
-  steer = null;
   hold = 0;
   newBest = false;
   host.go('spin');
@@ -61,7 +60,7 @@ function onEvent(type, arg, info) {
   } else if (type === 'rival') audio.sfx('paddle', 0, info);
   else if (type === 'bounce') audio.sfx('wall', 'side', info);
   else if (type === 'serve') audio.sfx('serve');
-  else if (type === 'arm') {
+  else if (type === 'choose') {
     audio.sfx('click');
     haptics.play('tap');
   } else if (type === 'land' && arg === 'open') host.crowdReact('clap');
@@ -91,13 +90,12 @@ function onEvent(type, arg, info) {
 export function tickSpin(dt) {
   if (!spinLive()) return;
   if (hold > 0) return void (hold -= dt);
-  const S = host.S;
-  g.update(dt, (S.right ? 1 : 0) - (S.left ? 1 : 0));
+  g.update(dt);
 }
 
 // ---------------------------------------------------------------- input
-// Shots are played on the press, not the release, and steering and tapping are
-// followed separately so two thumbs work together.
+// Three buttons and nothing else: first they are the shots, then where to hit.
+// They act on the press, not the release. Any tap moves on from a card.
 
 function barLayout() {
   const h = H >= 440 ? 38 : 26;
@@ -106,53 +104,32 @@ function barLayout() {
   return { x: Math.round((W - bw * 3 - 10) / 2), y: H - h - 7, bw, h };
 }
 
-function shotAt(p) {
+function buttonAt(p) {
   const b = barLayout();
-  if (p.y < b.y - 5) return null;
+  if (p.y < b.y - 8) return -1;
   const i = Math.floor((p.x - b.x + 2.5) / (b.bw + 5));
-  return SHOTS[i] || null;
+  return i >= 0 && i < 3 ? i : -1;
 }
 
-function play(shot) {
-  if (hold > 0) return;
-  pressed[shot || g.armed || g.shot] = host.S.time;
-  g.swing(shot);
+function press(i) {
+  if (g.goOn()) return host.audio.sfx('confirm');
+  if (hold > 0 || i < 0) return;
+  pressed[i] = host.S.time;
+  if (!g.shot) g.choose(SHOTS[i]);
+  else if (!g.hit(SIDES[i]) && g.phase === 'in' && !g.pending) soonAt = host.S.time;
 }
 
-export function spinPointerDown(p, id, mouse) {
+export function spinPointerDown(p) {
   if (!spinLive()) return false;
-  const shot = shotAt(p);
-  if (shot) play(shot);
-  else if (mouse) play(); // a click on the court plays the chosen shot
-  else if (!steer) steer = { id, x: p.x, y: p.y, moved: 0, t: host.S.time };
+  press(buttonAt(p));
   return true;
-}
-
-export function spinPointerMove(p, id, mouse) {
-  if (!spinLive()) return false;
-  if (mouse) {
-    if (!shotAt(p)) g.movePlayerTo(unprojX(p.x, HIT_Y));
-  } else if (steer && steer.id === id) {
-    const dx = p.x - steer.x;
-    steer.x = p.x;
-    steer.moved += Math.abs(dx);
-    if (steer.moved > 2) g.movePlayerTo(g.player.x + (dx / proj(0, HIT_Y).s) * 1.3);
-  }
-  return true;
-}
-
-export function spinPointerUp(id, cancelled) {
-  if (!steer || steer.id !== id) return;
-  const tap = !cancelled && steer.moved < 6 && host.S.time - steer.t < 0.3;
-  steer = null;
-  if (tap && spinLive()) play();
 }
 
 export function spinKey(k) {
   if (!spinLive()) return false;
-  const i = ['1', '2', '3'].indexOf(k);
-  if (i < 0) return false;
-  play(SHOTS[i]);
+  const i = { 1: 0, 2: 1, 3: 2, arrowleft: 0, arrowdown: 1, arrowright: 2 }[k];
+  if (i === undefined) return false;
+  press(i);
   return true;
 }
 
@@ -271,9 +248,9 @@ function drawPlayer(q, wy, back, time) {
       }
       ctx.globalAlpha = 1;
     }
-  } else if (back && g.armed) {
-    // Readied: the racket goes to where that swing starts.
-    const s = SWING[(shot = g.armed)];
+  } else if (back && g.shot && g.phase === 'in') {
+    // Shot chosen: the racket goes to where that swing starts.
+    const s = SWING[(shot = g.shot)];
     [a, hx, hy] = [s.a[0], s.x[0], s.y[0]];
   }
   const rk = () => heldRacket(p.x + side * hx * px, y - 9 * px + hy * px, side * a, px * 0.95, back ? (shot ? SHOT_COL[shot] : PAL.cream) : '#f4f1de');
@@ -303,55 +280,31 @@ function drawNet() {
   for (const x of [l.x - 2, r.x]) rect(x, l.y - h - 3, 3, h + 4, PAL.ink);
 }
 
-// A flat ring on the grass, drawn as dots.
-function groundRing(x, y, r, c, dots = 26) {
-  for (let i = 0; i < dots; i++) {
-    const a = (i / dots) * Math.PI * 2;
-    rect(x + Math.cos(a) * r - 0.5, y + Math.sin(a) * r * 0.42 - 0.5, 2, 2, c);
+// A solid flat ring on the grass.
+function groundRing(x, y, r, c, thick = 2) {
+  const n = Math.ceil(r * 7);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    rect(x + Math.cos(a) * r - thick / 2, y + Math.sin(a) * r * 0.42 - thick / 2, thick, thick, c);
   }
 }
 
+// Step 2 only: a spot for each side to hit to, and the ring the ball is coming to.
 function drawAids() {
-  if (g.phase !== 'in' || g.struck) return;
-  // The open court: wherever the rival is not.
-  const zone = (a, b) => {
-    if (b - a < 6) return;
-    const [t0, t1, b0, b1] = [proj(a, 18), proj(b, 18), proj(a, 88), proj(b, 88)];
-    trap(Math.round(t0.y), t0.x, t1.x, Math.round(b0.y), b0.x, b1.x, PAL.yellow);
-  };
-  ctx.globalAlpha = 0.15;
-  zone(3, g.rival.x - OPEN_GAP);
-  zone(g.rival.x + OPEN_GAP, WW - 3);
-  ctx.globalAlpha = 1;
-
-  // Where to meet the ball: a ring that closes as it arrives.
-  const f = g.flight;
-  const c = proj(f.x1, HIT_Y);
-  const due = g.due;
-  const far = Math.abs(f.x1 - g.player.x) > REACH;
-  const now = Math.abs(due) <= g.cleanWindow(ANSWER[f.kind]);
-  const col = far ? '#ff6f5a' : now ? '#ffffff' : BALL_COL[f.kind];
-  groundRing(c.x, c.y, 9, col, 18);
-  groundRing(c.x, c.y, 9 + 30 * clamp(due / 1.1, 0, 1), col);
-  if (now) disc(c.x, c.y, 3, col);
-  if (far) {
-    const d = Math.sign(f.x1 - g.player.x);
-    const p = proj(g.player.x, HIT_Y);
-    text(d > 0 ? '>>' : '<<', p.x + d * 24, p.y - 22, '#ff8f7a', { align: 'center', shadow: PAL.ink, scale: 2 });
-  }
-
-  // Where it would land.
-  const aim = g.aim;
-  if (aim == null) return;
-  const out = aim < 3 || aim > WW - 3;
-  const m = proj(clamp(aim, -8, WW + 8), LAND_Y);
-  const ink = out ? '#ff6f5a' : Math.abs(aim - g.rival.x) >= OPEN_GAP ? PAL.yellowHi : PAL.white;
-  const [mx, my] = [Math.round(m.x), Math.round(m.y)];
-  for (const [dx, dy, w, h] of [[-8, 0, 5, 1], [4, 0, 5, 1], [0, -5, 1, 3], [0, 3, 1, 3]]) {
-    rect(mx + dx, my + dy + 1, w, h, PAL.ink);
-    rect(mx + dx, my + dy, w, h, ink);
-  }
-  if (out) text('OUT', mx, my - 14, ink, { align: 'center', shadow: PAL.ink });
+  if (g.phase !== 'in' || g.struck || !g.shot) return;
+  SIDES.forEach((side, i) => {
+    const m = proj(SIDE_X[side], LAND_Y - 6);
+    const open = g.sideIs(side) === 'open';
+    const c = open ? PAL.yellow : PAL.white;
+    ctx.globalAlpha = open ? 0.9 : 0.4;
+    groundRing(m.x, m.y, 15, c);
+    text(['<', '|', '>'][i], m.x, m.y - 3, c, { align: 'center', shadow: PAL.ink });
+    ctx.globalAlpha = 1;
+  });
+  const c = proj(g.flight.x1, HIT_Y);
+  const now = Math.abs(g.due) <= g.cleanWindow();
+  groundRing(c.x, c.y, 13, PAL.ink, 4);
+  groundRing(c.x, c.y, 13, now ? '#ffffff' : SHOT_COL[g.shot], now ? 3 : 2);
 }
 
 function drawSpinBall() {
@@ -368,18 +321,15 @@ function drawSpinBall() {
   });
   ctx.globalAlpha = 1;
   const p = proj(b.x, b.y);
-  const r = Math.max(3, 4.4 * p.s);
+  const r = Math.max(4, 5.6 * p.s);
   drawShadow(p.x, p.y, r, Math.max(1, r * 0.4), 0.4);
   const y = p.y - b.z * p.s - r;
   drawBall(p.x, y, r);
-  // What is coming. Later games only say once it has crossed the net.
-  if (g.phase === 'in' && !g.struck && (g.game < 3 || b.y > NET_Y)) {
-    const label = f.kind.toUpperCase();
-    const w = textW(label, 1, 1) + 8;
-    const x = clamp(p.x + r + 5, 4, W - w - 4);
-    rrect(x - 1, y - 7, w + 2, 13, 4, PAL.ink);
-    rrect(x, y - 6, w, 11, 3, col);
-    text(label, x + 4, y - 4, PAL.ink, { sp: 1 });
+  // While it waits: how high it is, down to its shadow.
+  if (g.choosing) {
+    for (let q = y + r + 2; q < p.y - 1; q += 4) rect(p.x - 0.5, q, 1, 2, PAL.white);
+    if (f.kind === 'fast') for (const [dx, n] of [[-5, 12], [0, 18], [5, 12]]) rect(p.x + dx, y - r - 3 - n, 1, n, col);
+    if (Math.floor(host.S.time * 3) % 2) for (const dx of [-1, 1]) text(dx < 0 ? '>' : '<', p.x + dx * (r + 8), y - 3, PAL.white, { align: 'center', shadow: PAL.ink });
   }
 }
 
@@ -387,6 +337,12 @@ export function drawSpin(vis) {
   if (!g || vis <= 0) return;
   const time = host.S.time;
   ctx.globalAlpha = 1;
+  if (g.choosing) {
+    // Everything but the ball steps back while there is a choice to make.
+    ctx.globalAlpha = 0.35;
+    rect(0, 0, W, H, '#06120c');
+    ctx.globalAlpha = 1;
+  }
   drawAids();
   drawPlayer(g.rival, RIVAL_Y, false, time);
   const nearSide = !g.ball || g.ball.y > NET_Y;
@@ -430,7 +386,7 @@ function drawSpinHUD() {
   // The objective and how far along it is.
   const goal = g.goal;
   const done = !!g.goalNote;
-  const label = done ? 'OBJECTIVE DONE +150' : goal.text;
+  const label = done ? 'GOAL DONE +150' : 'GOAL: ' + goal.text;
   const pips = goal.n * 9;
   const gw = textW(label, 1, 0) + pips + 18;
   const gx = Math.round(W / 2 - gw / 2);
@@ -444,67 +400,105 @@ function drawSpinHUD() {
   }
 }
 
-// A shot's flight, in miniature.
-function shotArt(shot, x, y, w, c) {
-  for (let i = 0; i <= w; i += 2) {
-    const u = i / w;
-    const h = shot === 'flat' ? 2 + u * 2 : shot === 'loop' ? 10 * 4 * u * (1 - u) * 0.95 : 7 * Math.sin(Math.PI * Math.min(1, u * 1.5)) * (u < 0.67 ? 1 : 0);
-    rect(x + i, y - h, 2, 1, c);
-  }
-  disc(x + w + 2, y - (shot === 'flat' ? 4 : 0), 1.5, c);
-}
-
+// The three buttons. Lit when they want an answer, dim when there is nothing to do.
 function drawBar() {
   const L = barLayout();
-  const due = g.due;
-  const live = g.phase === 'in' && !g.struck && !g.pending;
+  const time = host.S.time;
+  const live = g.phase === 'in' && !g.struck && !g.pending && !g.waiting;
+  const aiming = !!g.shot && g.phase !== 'ready';
   const tall = L.h > 30;
-  SHOTS.forEach((shot, i) => {
+  const guide = g.game === 1 && g.returns < 6;
+  if (!live) ctx.globalAlpha = 0.45;
+  for (let i = 0; i < 3; i++) {
     const x = L.x + i * (L.bw + 5);
-    const c = SHOT_COL[shot];
-    const down = host.S.time - (pressed[shot] ?? -9) < 0.14;
-    const on = down || g.armed === shot || (g.pending && g.pending.shot === shot);
+    const down = time - (pressed[i] ?? -9) < 0.14;
     const y = L.y + (down ? 2 : 0);
-    // The first few balls: the shot that answers this one glows.
-    const tip = live && g.game === 1 && g.returns < 5 && ANSWER[g.flight.kind] === shot && Math.floor(host.S.time * 5) % 2;
+    const shot = SHOTS[i];
+    const is = g.sideIs(SIDES[i]);
+    const best = live && guide && (aiming ? is === 'open' : ANSWER[g.flight.kind] === shot);
+    const c = aiming ? (is === 'open' ? PAL.yellow : PAL.cream) : SHOT_COL[shot];
+    const name = (aiming ? SIDES[i] : shot).toUpperCase();
+    const sub = aiming ? { open: 'OPEN', good: 'OK', rival: 'RIVAL HERE' }[is] : 'FOR ' + { flat: 'HIGH', slice: 'FAST', loop: 'LOW' }[shot];
+    const on = down || (best && Math.floor(time * 3) % 2 === 0);
     rrect(x - 2, L.y - 1, L.bw + 4, L.h + 5, 7, PAL.ink);
-    rrect(x - 1, y - 1, L.bw + 2, L.h + 2, 6, tip ? '#ffffff' : c);
+    rrect(x - 1, y - 1, L.bw + 2, L.h + 2, 6, c);
     rrect(x, y, L.bw, L.h, 5, on ? c : PAL.panel);
     const ink = on ? PAL.ink : PAL.cream;
-    const name = shot.toUpperCase();
-    const beats = 'FOR ' + { flat: 'HIGH', slice: 'FAST', loop: 'LOW' }[shot];
-    if (tall) {
-      shotArt(shot, x + L.bw - 28, y + 15, 20, on ? PAL.ink : c);
-      text(name, x + 7, y + 8, ink, { sp: 1 });
-      text(beats, x + 7, y + 24, on ? PAL.ink : c, { sp: 1 });
-    } else {
-      text(name, x + L.bw / 2, y + 4, ink, { align: 'center', sp: 1 });
-      text(beats, x + L.bw / 2, y + 15, on ? PAL.ink : c, { align: 'center', sp: 0 });
-    }
-    if (!host.S.touch && tall) text(String(i + 1), x + L.bw - 9, y + 24, on ? PAL.ink : PAL.dim);
-  });
-  // The one cue: when to choose, and when to swing.
-  if (!live) return;
-  const now = due <= 0.16;
-  const msg = now ? 'NOW!' : g.armed ? g.armed.toUpperCase() + ' READY - TAP AT THE RING' : 'SHOT CHOICE';
-  const w = textW(msg, 1, 1) + 14;
-  const y = L.y - 18;
-  // Short screens have no room under the player's feet: stand the cue beside them.
-  const px = proj(g.player.x, HIT_Y).x;
-  const cx = tall ? W / 2 : px > W / 2 ? px - w / 2 - 26 : px + w / 2 + 26;
-  rrect(cx - w / 2 - 1, y - 1, w + 2, 15, 5, PAL.ink);
-  rrect(cx - w / 2, y, w, 13, 4, now ? PAL.yellow : due > EARLY ? PAL.panel : PAL.panelHi);
-  text(msg, cx, y + 3, now ? PAL.ink : PAL.cream, { align: 'center', sp: 1 });
+    const big = tall && textW(name, 2, 0) <= L.bw - 6 ? 2 : 1;
+    text(name, x + L.bw / 2, y + (tall ? (big === 2 ? 5 : 9) : 4), ink, { align: 'center', scale: big, sp: big === 2 ? 0 : 1 });
+    text(sub, x + L.bw / 2, y + L.h - 12, on ? PAL.ink : c, { align: 'center', sp: 0 });
+  }
+  ctx.globalAlpha = 1;
+}
+
+function pillText(msg, y, face, ink, scale = 1) {
+  const w = textW(msg, scale, 1) + 16;
+  const h = 7 * scale + 8;
+  rrect(W / 2 - w / 2 - 1, y - 1, w + 2, h + 2, 5, PAL.ink);
+  rrect(W / 2 - w / 2, y, w, h, 4, face);
+  text(msg, W / 2, y + 4, ink, { align: 'center', scale, sp: 1 });
+}
+
+// Step 2's timing bar: the ball runs along it; tap while it is in the gold.
+function drawTiming() {
+  const L = barLayout();
+  const w = Math.min(200, W - 24);
+  const x = Math.round(W / 2 - w / 2);
+  const y = L.y - 15;
+  const span = [1.3, -LATE];
+  const at = (due) => x + 3 + (w - 6) * clamp((span[0] - due) / (span[0] - span[1]), 0, 1);
+  const cw = g.cleanWindow();
+  const now = Math.abs(g.due) <= cw;
+  rrect(x - 1, y - 1, w + 2, 12, 5, PAL.cream);
+  rrect(x, y, w, 10, 4, PAL.panel);
+  rect(at(EARLY), y + 2, at(-LATE) - at(EARLY), 6, '#7a5a2a');
+  rect(at(cw), y + 1, at(-cw) - at(cw), 8, now ? '#ffffff' : PAL.yellow);
+  const bx = at(g.due);
+  disc(bx, y + 4.5, 6, PAL.ink);
+  disc(bx, y + 4.5, 5, '#d8f04a');
+}
+
+// What to do now, always in the same place: over the far court.
+function drawStep() {
+  if (g.phase === 'out' && g.last && !g.last.fail) {
+    const r = g.last;
+    const word = r.clean ? 'CLEAN HIT' : r.timing === 'early' ? 'A BIT EARLY' : 'A BIT LATE';
+    pillText(word + ' +' + r.gain, barLayout().y - 22, r.clean ? PAL.yellow : PAL.cream, PAL.ink);
+    return;
+  }
+  if (g.phase !== 'in' || g.struck || g.pending) return;
+  // Clear of the spots to hit to, and never over the waiting ball.
+  const b = proj(g.ball.x, g.ball.y, g.ball.z);
+  const top = Math.round(proj(100, 78).y) - 10;
+  const y = g.choosing ? Math.min(top, Math.round(b.y) - 58) : top;
+  if (!g.shot) {
+    if (g.choosing) step(y, g.flight.kind.toUpperCase() + ' BALL', '1. PICK A SHOT', BALL_COL[g.flight.kind]);
+    return;
+  }
+  const now = Math.abs(g.due) <= g.cleanWindow();
+  const soon = host.S.time - soonAt < 0.5;
+  if (now) step(y, 'TAP NOW!', '2. LEFT, MIDDLE OR RIGHT', PAL.white);
+  else step(y, soon ? 'WAIT...' : g.due < 0 ? 'HURRY!' : 'GET READY', '2. TAP WHEN THE BALL IS IN THE GOLD', PAL.yellow);
+  drawTiming();
+}
+
+function step(y, title, line, col) {
+  const w = Math.max(textW(title, 2, 1), textW(line, 1, 0)) + 20;
+  rrect(W / 2 - w / 2 - 1, y - 1, w + 2, 36, 6, col);
+  rrect(W / 2 - w / 2, y, w, 34, 5, PAL.panel);
+  text(title, W / 2, y + 5, col, { align: 'center', scale: 2, sp: 1 });
+  text(line, W / 2, y + 23, PAL.cream, { align: 'center', sp: 0 });
 }
 
 function notice(title, lines, col) {
-  const y = Math.round(proj(100, NET_Y).y) - 8;
+  const y = Math.round(proj(100, NET_Y).y) - 30;
   const w = Math.max(...lines.map((s) => textW(s, 1, 0)), textW(title, 2, 1)) + 20;
-  const h = 25 + lines.length * 11;
+  const h = 40 + lines.length * 11;
   rrect(W / 2 - w / 2 - 1, y - 1, w + 2, h + 2, 6, col);
   rrect(W / 2 - w / 2, y, w, h, 5, PAL.panel);
   text(title, W / 2, y + 7, col, { align: 'center', scale: 2, sp: 1 });
   lines.forEach((s, i) => text(s, W / 2, y + 26 + i * 11, PAL.cream, { align: 'center', sp: 0 }));
+  if (Math.floor(host.S.time * 2.5) % 3) text('TAP TO CONTINUE', W / 2, y + h - 12, col, { align: 'center', sp: 1 });
 }
 
 // ---------------------------------------------------------------- screens
@@ -517,13 +511,14 @@ export const SPIN_SCREENS = {
     ctx.globalAlpha = 1;
     drawBar();
     iconBtn('pause', 'pause', W - 23, 7, pauseSpin);
-    if (g.phase === 'ready' && g.rally === 1) {
-      notice('GAME ' + g.game, g.game === 1 ? ['MOVE TO THE RING, PICK A SHOT,', 'TAP IT AS THE RING CLOSES'] : ['THE RIVAL IS QUICKER NOW'], PAL.yellow);
+    if (g.phase === 'ready' && g.waiting) {
+      notice('GAME ' + g.game, g.game === 1 ? ['1. THE BALL STOPS: PICK A SHOT', '2. IT COMES TO YOU: TAP A SIDE', 'HIT IT AWAY FROM THE RIVAL'] : ['THE RIVAL IS QUICKER NOW'], PAL.yellow);
     } else if (g.phase === 'point' && g.result && g.pt > 0.15) {
       const r = g.result;
       notice(r.title, [r.why, r.won ? 'POINT TO YOU +100' : 'POINT TO THE RIVAL'], r.won ? PAL.yellow : '#ff8f7a');
-    } else if (hold > 0) notice('READY', ['PLAY ON'], PAL.yellow);
-    host.S.primary = () => play();
+    } else if (hold > 0) pillText('READY?', Math.round(proj(100, NET_Y).y) + 20, PAL.yellow, PAL.ink, 2);
+    else drawStep();
+    host.S.primary = () => press(g.shot ? 1 : -1);
     host.S.back = pauseSpin;
   },
 

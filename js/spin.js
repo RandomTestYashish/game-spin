@@ -1,11 +1,12 @@
 // Spin: one tennis point at a time against a rival. No DOM access.
 //
-// The loop: the rival plays a HIGH, FAST or LOW ball; the player picks FLAT,
-// SLICE or LOOP and swings as the ball reaches them. Three things decide the
-// return, and nothing is left to chance:
-//   timing     how close to the ball's arrival the swing was
-//   the read   which shot was played to which ball
-//   placement  where the player stood under the ball, against where the rival is
+// One thing at a time, so a person can follow it:
+//   1 choose   the rival's HIGH, FAST or LOW ball stops in the air over the
+//              net until the player picks FLAT, SLICE or LOOP
+//   2 hit      the ball comes on slowly; LEFT, MIDDLE or RIGHT swings, and
+//              sends it there. The player runs to the ball by themselves
+//   3 see why  a point that ends waits for a tap, with the reason on screen
+// Timing, the right shot and the placement decide it; nothing is random.
 // Court coordinates are the main game's (js/game.js).
 
 import { WW } from './game.js';
@@ -15,8 +16,10 @@ export const NET_H = 11;
 export const HIT_Y = 200; // the line the ball is met on
 export const RIVAL_Y = 14;
 export const LAND_Y = 48; // where returns land
-export const REACH = 32; // how far to either side the racket gets
 export const SHOTS = ['flat', 'slice', 'loop'];
+export const SIDES = ['left', 'middle', 'right'];
+export const SIDE_X = { left: 28, middle: 100, right: 172 }; // where each one lands
+export const STOP_Y = NET_Y + 14; // the ball waits here for the choice
 
 // Which shot answers which ball.
 export const READS = {
@@ -26,24 +29,24 @@ export const READS = {
 };
 export const ANSWER = { high: 'flat', fast: 'slice', low: 'loop' };
 
-export const CLEAN = 0.12; // seconds either side of the perfect moment
-const CLEAN_K = { good: 1.25, ok: 1, bad: 0.55 }; // the right shot is easier to time
-export const EARLY = 0.42; // a tap before this only readies the shot
-export const LATE = 0.22; // after this the ball has gone
+export const CLEAN = 0.2; // seconds either side of the perfect moment
+const CLEAN_K = { good: 1.25, ok: 1, bad: 0.6 }; // the right shot is easier to time
+export const EARLY = 0.6; // a tap before this is too soon to count, and costs nothing
+export const LATE = 0.42; // after this the ball has gone
 
 export const POINTS = { clean: 50, loose: 20, read: 25, open: 50, good: 25, rival: 5, point: 100, goal: 150, game: 300 };
 export const OPEN_GAP = 62; // this far from the rival is the open court
 const GOOD_GAP = 34;
 
 const OUT = {
-  flat: { T: 0.66, loose: 0.86, peak: 10, peak2: 12, curve: 0 },
-  slice: { T: 1.0, loose: 1.1, peak: 13, peak2: 4, curve: 16 },
-  loop: { T: 1.3, loose: 1.35, peak: 54, peak2: 30, curve: 0 },
+  flat: { T: 0.95, loose: 1.2, peak: 10, peak2: 12, curve: 0 },
+  slice: { T: 1.4, loose: 1.5, peak: 13, peak2: 4, curve: 16 },
+  loop: { T: 1.8, loose: 1.85, peak: 54, peak2: 30, curve: 0 },
 };
 const IN = {
-  high: { T: 1.8, peak: 46, peak2: 34 },
-  fast: { T: 1.25, peak: 11, peak2: 14 },
-  low: { T: 1.55, peak: 13, peak2: 6 },
+  high: { T: 3.7, peak: 46, peak2: 34 },
+  fast: { T: 2.9, peak: 11, peak2: 14 },
+  low: { T: 3.4, peak: 13, peak2: 6 },
 };
 
 // Rally objectives, one at a time. They carry over from rally to rally until
@@ -58,6 +61,9 @@ export const GOALS = [
 ];
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// What to do differently, in a line.
+const why = (r) => `${r.kind.toUpperCase()} BALL: TRY ${ANSWER[r.kind].toUpperCase()} NEXT TIME`;
 
 // Where a flight is at time t (it keeps going past its end).
 export function flightAt(f, t) {
@@ -98,16 +104,17 @@ export class SpinGame {
     this.flight = null;
     this.trail = [];
     this.floaters = [];
-    this.shot = 'flat'; // the last shot chosen (Space or a tap on the court plays it)
+    this.shot = null; // the shot chosen for the ball on its way
     this.last = null; // the last return, graded
     this.result = null; // how the last point ended
     this.over = false;
-    this.nextRally(2.6);
+    this.nextRally();
+    this.waiting = true; // the opening card waits for a tap
   }
 
   // ---- the point
 
-  nextRally(wait = 1.1) {
+  nextRally(wait = 0.7) {
     this.rally++;
     this.hits = 0;
     this.seen = new Set();
@@ -119,8 +126,9 @@ export class SpinGame {
     this.ball = null;
     this.trail = [];
     this.result = null;
-    this.armed = null;
+    this.shot = null;
     this.pending = null;
+    this.waiting = false;
     this.rival.to = WW / 2;
     this.rival.pace = 90;
   }
@@ -134,15 +142,37 @@ export class SpinGame {
     return this.phase === 'in' ? this.flight.T - this.flight.t : Infinity;
   }
 
-  cleanWindow(shot) {
-    return CLEAN * CLEAN_K[READS[this.flight.kind][shot]];
+  // The ball is standing still until a shot is picked.
+  get choosing() {
+    return this.phase === 'in' && !this.shot && this.ball.y >= STOP_Y;
   }
 
-  // Where a return would land from where the player stands now; null: out of reach.
-  get aim() {
-    if (this.phase !== 'in' || this.struck) return null;
-    const off = (this.flight.x1 - this.player.x) / REACH;
-    return Math.abs(off) > 1 ? null : WW / 2 + off * 110;
+  // The first two balls also wait at the perfect moment, to show when it is.
+  get holding() {
+    return this.phase === 'in' && this.game === 1 && this.returns < 2 && !!this.shot && !this.pending && this.due <= 0.02;
+  }
+
+  cleanWindow(shot = this.shot) {
+    return CLEAN * CLEAN_K[READS[this.flight.kind][shot]] * Math.max(0.65, 1.12 - this.game * 0.12);
+  }
+
+  // How a side stands against the rival: 'open', 'good' or 'rival'.
+  sideIs(side) {
+    const gap = Math.abs(SIDE_X[side] - this.rival.x);
+    return gap >= OPEN_GAP ? 'open' : gap >= GOOD_GAP ? 'good' : 'rival';
+  }
+
+  // A tap that moves on from a card. Returns whether there was one.
+  goOn() {
+    if (!this.waiting) return false;
+    if (this.phase === 'point' && this.pt < 0.6) return true; // not by accident
+    this.waiting = false;
+    if (this.phase === 'ready') this.pt = 0;
+    else if (this.over) {
+      this.phase = 'over';
+      this.emit('over', this.won);
+    } else this.nextRally();
+    return true;
   }
 
   serveIn() {
@@ -158,15 +188,14 @@ export class SpinGame {
 
   rivalHit(kind, slow = 1) {
     const k = IN[kind];
-    const pace = Math.max(0.68, 1.06 - this.game * 0.06 - this.hits * 0.015) * slow;
+    const pace = Math.max(0.6, 1.08 - this.game * 0.08 - this.hits * 0.01) * slow;
     const spread = 34 + this.game * 8;
     const x1 = clamp(this.player.x + (this.rng() * 2 - 1) * spread, 30, WW - 30);
     this.setFlight({ side: 'in', kind, x0: this.rival.x, y0: RIVAL_Y, z0: 12, x1, y1: HIT_Y, by: 160, T: k.T * pace, peak: k.peak, peak2: k.peak2, curve: 0 });
     this.phase = 'in';
     this.struck = false;
-    this.armed = null;
+    this.shot = null;
     this.pending = null;
-    this.steered = false;
     this.rival.swing = { t: 0, shot: 'flat' };
     this.rival.to = WW / 2;
   }
@@ -181,51 +210,40 @@ export class SpinGame {
 
   // ---- the player
 
-  movePlayerTo(x) {
-    this.player.x = clamp(x, 8, WW - 8);
-    this.steered = true;
-  }
-
-  // A tap on a shot. Well before the ball arrives it only readies the shot;
-  // close to it, it is the swing.
-  swing(shot = this.armed || this.shot) {
+  // Step 1: the shot.
+  choose(shot) {
+    if (this.phase !== 'in' || this.shot) return false;
     this.shot = shot;
-    if (this.phase !== 'in' || this.struck || this.pending) return false;
-    const due = this.due;
-    if (due > EARLY) {
-      this.armed = shot;
-      this.emit('arm', shot);
-      return true;
-    }
-    this.startSwing(shot, due);
+    this.emit('choose', shot);
     return true;
   }
 
-  startSwing(shot, due) {
-    this.pending = { shot, due };
-    this.player.side = this.flight.x1 >= this.player.x ? 1 : -1;
-    this.player.swing = { shot, t: 0 };
-    this.emit('swing', shot);
+  // Step 2: the swing, and where to.
+  hit(side) {
+    if (this.phase !== 'in' || !this.shot || this.struck || this.pending) return false;
+    if (this.due > EARLY) return false;
+    this.pending = { shot: this.shot, side, due: this.due };
+    this.player.side = 1;
+    this.player.swing = { shot: this.shot, t: 0 };
+    this.emit('swing', this.shot);
+    return true;
   }
 
   strike() {
-    const { shot, due } = this.pending;
+    const { shot, side, due } = this.pending;
     const f = this.flight;
     this.pending = null;
     this.struck = true;
-    const off = (this.ball.x - this.player.x) / REACH;
-    if (Math.abs(off) > 1) return this.miss('OUT OF REACH', 'MOVE TO THE RING FIRST');
     const read = READS[f.kind][shot];
-    const clean = Math.abs(due) <= CLEAN * CLEAN_K[read];
+    const clean = Math.abs(due) <= this.cleanWindow(shot);
     const timing = clean ? 'clean' : due > 0 ? 'early' : 'late';
     // Early drags the ball left, late pushes it right.
-    const x = WW / 2 + off * 110 + (clean ? 0 : due > 0 ? -14 : 14);
+    const x = SIDE_X[side] + (clean ? 0 : due > 0 ? -14 : 14);
     const gap = Math.abs(clamp(x, 0, WW) - this.rival.x);
     let fail = null;
     if (!clean && read === 'bad') fail = shot === 'loop' ? 'long' : 'net';
-    else if (x < 3 || x > WW - 3) fail = 'wide';
     const place = fail ? null : gap >= OPEN_GAP ? 'open' : gap >= GOOD_GAP ? 'good' : 'rival';
-    const r = { shot, kind: f.kind, read, clean, timing, place, fail, x };
+    const r = { shot, side, kind: f.kind, read, clean, timing, place, fail, x };
     this.last = r;
 
     const o = OUT[shot];
@@ -237,7 +255,7 @@ export class SpinGame {
     this.setFlight({
       side: 'out', kind: shot, x0: this.ball.x, y0, z0: Math.max(4, this.ball.z),
       x1: this.ball.x + (x - this.ball.x) / fb, y1, by, T,
-      peak: fail === 'net' ? 1 : o.peak, peak2: o.peak2, curve: off >= 0 ? -o.curve : o.curve, land: false,
+      peak: fail === 'net' ? 1 : o.peak, peak2: o.peak2, curve: x >= WW / 2 ? -o.curve : o.curve, land: false,
     });
     this.phase = 'out';
     this.emit('return', shot, r);
@@ -249,11 +267,10 @@ export class SpinGame {
       this.best = Math.max(this.best, this.hits);
       if (clean) this.cleans++;
       const bonus = read === 'good' ? POINTS.read : 0;
-      this.add(good + bonus, this.player.x, HIT_Y, `${timing.toUpperCase()} ${shot.toUpperCase()}`, clean ? 'good' : 'soft');
+      this.score += r.gain = good + bonus;
       this.chase(shot, clean);
       this.track(r);
     } else {
-      this.float(timing === 'clean' ? 'CLEAN' : timing.toUpperCase(), this.player.x, HIT_Y, 'bad');
       this.breakRow();
     }
   }
@@ -263,7 +280,7 @@ export class SpinGame {
   chase(shot, clean) {
     const f = this.flight;
     const v = this.rival;
-    const speed = (88 + this.game * 8) * Math.max(0.55, 1.3 - (this.hits - 1) * 0.13);
+    const speed = (56 + this.game * 6) * Math.max(0.5, 1.35 - (this.hits - 1) * 0.16);
     const to = clamp(f.x1, 8, WW - 8);
     const need = Math.abs(to - v.x);
     const can = speed * f.T + 20;
@@ -272,7 +289,7 @@ export class SpinGame {
     v.to = to;
     v.pace = f.reached ? Math.max(40, need / (f.T * 0.9)) : speed;
     // After a slice the rival is slow to get back to the middle.
-    v.back = shot === 'slice' ? 34 : clean ? 58 : 80;
+    v.back = shot === 'slice' ? 16 : clean ? 28 : 42;
   }
 
   reply() {
@@ -295,6 +312,7 @@ export class SpinGame {
   endPoint(won, title, why) {
     this.phase = 'point';
     this.pt = 0;
+    this.waiting = true;
     if (won) this.you++;
     else this.them++;
     this.result = { won, title, why, gain: won ? POINTS.point : 0 };
@@ -340,7 +358,7 @@ export class SpinGame {
 
   // ---- time
 
-  update(dt, axis = 0) {
+  update(dt) {
     this.t += dt;
     if (this.goalNote && (this.goalNote.t -= dt) <= 0) {
       this.goalNote = null;
@@ -354,35 +372,31 @@ export class SpinGame {
     }
     this.floaters = this.floaters.filter((f) => f.life > 0);
 
+    this.pt += dt;
     const p = this.player;
-    const was = p.x;
-    if (axis) this.movePlayerTo(p.x + axis * 190 * dt);
-    // Left alone, the player drifts under the ball; steering takes over fully.
-    else if (this.phase === 'in' && !this.steered && !this.struck) {
-      const d = this.flight.x1 - p.x;
-      if (Math.abs(d) > 6) p.x += Math.sign(d) * Math.min(Math.abs(d) - 6, 42 * dt);
+    const stopped = this.choosing || this.holding;
+    if (stopped) {
+      p.vx = this.rival.vx = 0;
+      return;
     }
-    p.vx = dt > 0 ? (p.x - was) / dt : 0;
+    // The player runs to the ball unasked, to stand just beside it.
+    const d = this.phase === 'in' ? this.flight.x1 - 13 - p.x : 0;
+    const go = clamp(d * 4, -95, 95) * dt;
+    p.x += go;
+    p.vx = dt > 0 ? go / dt : 0;
     const v = this.rival;
     const step = clamp(v.to - v.x, -v.pace * dt, v.pace * dt);
     v.x += step;
     v.vx = dt > 0 ? step / dt : 0;
     for (const q of [p, v]) if (q.swing && (q.swing.t += dt) > 0.45) q.swing = null;
 
-    this.pt += dt;
     if (this.phase === 'ready') {
-      if (this.pt >= this.wait) this.serveIn();
+      if (!this.waiting && this.pt >= this.wait) this.serveIn();
       return;
     }
     this.moveBall(dt);
     if (this.phase === 'in') this.incoming();
     else if (this.phase === 'out') this.outgoing();
-    else if (this.phase === 'point' && this.pt > 2.1) {
-      if (this.over) {
-        this.phase = 'over';
-        this.emit('over', this.won);
-      } else this.nextRally();
-    }
   }
 
   moveBall(dt) {
@@ -393,7 +407,8 @@ export class SpinGame {
       return;
     }
     const before = f.t / f.T;
-    f.t += dt;
+    // Quick to the net, then slow while the player has something to do.
+    f.t += dt * (f.side === 'in' && this.ball.y < STOP_Y ? 1.9 : 1);
     this.ball = flightAt(f, f.t);
     this.trail.push({ ...this.ball });
     if (this.trail.length > 16) this.trail.shift();
@@ -411,13 +426,7 @@ export class SpinGame {
       if (due <= 0.05) this.strike();
       return;
     }
-    // A shot readied but never timed still gets played, late.
-    if (this.armed && due <= -0.16) return this.startSwing(this.armed, -0.17);
-    if (due < -LATE) {
-      const far = Math.abs(this.ball.x - this.player.x) > REACH;
-      if (far) this.miss('OUT OF REACH', 'MOVE TO THE RING FIRST');
-      else this.miss('NO SWING', 'TAP A SHOT AT THE RING');
-    }
+    if (due < -LATE) this.miss('TOO LATE', 'THE BALL WENT PAST');
   }
 
   outgoing() {
@@ -425,20 +434,19 @@ export class SpinGame {
     const r = this.last;
     const u = f.t / f.T;
     if (r.fail === 'net') {
-      if (f.stopped) this.endPoint(false, 'INTO THE NET', `${r.shot.toUpperCase()} ON A ${r.kind.toUpperCase()} BALL, ${r.timing.toUpperCase()}`);
+      if (f.stopped) this.endPoint(false, 'INTO THE NET', why(r));
       return;
     }
     if (!f.land && u >= f.fb) {
       f.land = true;
-      if (r.fail === 'long') return this.endPoint(false, 'LONG', `LOOP ON A FAST BALL, ${r.timing.toUpperCase()}`);
-      if (r.fail === 'wide') return this.endPoint(false, 'WIDE', r.clean ? 'TOO FAR FROM THE BALL' : `${r.timing.toUpperCase()} SWING NEAR THE LINE`);
+      if (r.fail === 'long') return this.endPoint(false, 'LONG', why(r));
       const label = { open: 'OPEN COURT', good: 'GOOD PLACE', rival: 'AT THE RIVAL' }[r.place];
       this.add(POINTS[r.place], r.x, LAND_Y, label, r.place === 'open' ? 'good' : r.place === 'good' ? 'soft' : 'bad');
       this.emit('land', r.place, { x: r.x });
     }
     if (u < 1) return;
     if (f.reached) this.reply();
-    else this.endPoint(true, 'WINNER!', `${r.clean ? 'CLEAN ' : ''}${r.shot.toUpperCase()}, RIVAL BEATEN`);
+    else this.endPoint(true, 'WINNER!', 'THE RIVAL COULD NOT REACH IT');
   }
 }
 

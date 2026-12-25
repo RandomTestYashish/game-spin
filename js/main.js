@@ -12,7 +12,7 @@ import { ui, beginUI, region, hitTest, pill, ghost, card, tile, cardArt, roundBt
 import { AudioSys, COURT_TRACKS, RUSH_TEMPO } from './audio.js';
 import { haptics } from './haptics.js';
 import { setupMultiplayer, openMultiplayer, bootMultiplayer, tickMultiplayer, drawOpponentHUD, onRunEnd, onCourtCleared, onPlayStarted, onPause, applyBroken, typing, typeChar, submitName, leaveMatch, openFriendsBoard, friendsOn, MP_SCREENS, MP_SCREEN_NAMES, mp } from './multiplayer.js';
-import { setupSpin, startSpin, pauseSpin, tickSpin, drawSpin, spinLive, spinPointerDown, spinPointerMove, spinPointerUp, spinKey, spin, SPIN_SCREENS, SPIN_NAMES } from './spinview.js';
+import { setupSpin, startSpin, pauseSpin, tickSpin, drawSpin, spinLive, spinPointerDown, spinKey, spin, SPIN_SCREENS, SPIN_NAMES } from './spinview.js';
 import { Save, BOARD_SIZE, cleanName } from './save.js';
 import { onlineEnabled } from './config.js';
 import { fetchTopScores, submitScore, nameTaken } from './remote.js';
@@ -2281,9 +2281,8 @@ canvas.addEventListener('pointerdown', (e) => {
   const p = toLogical(e);
   const r = hitTest(p.x, p.y);
   if (r || !spinLive()) ptr = { id: e.pointerId, x: p.x, moved: 0, t: S.time, region: r ? r.id : null };
-  if (!r && spinPointerDown(p, e.pointerId, e.pointerType === 'mouse')) {
-    // Spin follows its own pointers, so one thumb steers while the other taps.
-    // (ptr is left alone: a second finger must not take over a held button.)
+  if (!r && spinPointerDown(p)) {
+    // Spin acts on the press, with its own three buttons.
   } else if (r) {
     ui.pressed = r.id;
     dragFresh = true;
@@ -2314,7 +2313,6 @@ canvas.addEventListener('pointermove', (e) => {
   ui.hover = e.pointerType === 'mouse' && r ? r.id : null;
   canvas.style.cursor = ui.hover ? 'pointer' : '';
   canvas.style.cursor = ui.hover ? 'pointer' : 'default';
-  if (spinPointerMove(p, e.pointerId, e.pointerType === 'mouse')) return;
   if (ptr && ptr.region) {
     const held = ui.regions.find((q) => q.id === ptr.region);
     if (held && held.drag) held.drag(p.x, p.y);
@@ -2337,7 +2335,6 @@ function release(e, cancelled) {
   // Phones only allow sound to start when a touch ENDS, not when it begins,
   // so the audio is unlocked here as well as on pointerdown.
   if (!cancelled) audio.unlock();
-  spinPointerUp(e.pointerId, cancelled);
   if (!ptr) return;
   const p = toLogical(e);
   if (ptr.region) {

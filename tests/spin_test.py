@@ -3,6 +3,7 @@
     python tests/spin_test.py [screenshot folder] [rules|phone|keys ...]
 """
 
+import os
 import sys
 import time
 
@@ -15,40 +16,42 @@ check = e2e.check
 RULES = r"""async () => {
   const { SpinGame, READS, GOALS, tennis } = await import('/js/spin.js');
   const out = {};
-  // Plays one ball of a kind: swing `due` seconds before it arrives, standing `off` (-1..1) under it.
-  const one = (kind, shot, due, off = 0, setup) => {
-    const ev = [];
-    const g = new SpinGame((t, a) => ev.push(t), () => 0.5);
-    g.phase = 'ready'; g.rivalHit(kind); g.player.x = g.flight.x1 - off * 32; g.steered = true;
-    if (setup) setup(g);
+  // Plays one ball: pick a shot, then swing `due` seconds before it arrives.
+  const one = (kind, shot, due, side = 'middle', game = 2) => {
+    const g = new SpinGame(() => {}, () => 0.5, { game });
+    g.goOn(); g.rivalHit(kind);
     let n = 0, tapped = false;
-    while (g.phase === 'in' && n++ < 2000) { if (shot && !tapped && g.due <= due) tapped = g.swing(shot); g.update(1 / 240); }
-    while (g.phase === 'out' && n++ < 4000) g.update(1 / 240);
-    return { g, r: g.last, ev, score: g.score, title: g.result && g.result.title };
+    while (g.phase === 'in' && n++ < 4000) {
+      if (g.choosing) { if (!shot) break; g.choose(shot); }
+      if (due !== null && !tapped && g.shot && g.due <= due) tapped = g.hit(side);
+      g.update(1 / 240);
+    }
+    while (g.phase === 'out' && n++ < 8000) g.update(1 / 240);
+    return { g, r: g.last, score: g.score, title: g.result && g.result.title };
   };
   out.grades = {};
-  for (const [n, d] of [['early', 0.3], ['clean', 0.02], ['late', -0.17]]) out.grades[n] = one('high', 'flat', d).r.timing;
-  out.cleanScore = one('high', 'flat', 0.02).score; out.lateScore = one('high', 'flat', -0.17).score;
-  out.net = one('low', 'flat', 0.3).title; out.long = one('fast', 'loop', 0.3).title;
+  for (const [n, d] of [['early', 0.45], ['clean', 0.02], ['late', -0.33]]) out.grades[n] = one('high', 'flat', d).r.timing;
+  out.cleanScore = one('high', 'flat', 0.02).score; out.lateScore = one('high', 'flat', -0.33).score;
+  out.net = one('low', 'flat', 0.4).title; out.long = one('fast', 'loop', 0.4).title;
   out.badButClean = one('low', 'flat', 0.02).r.fail;
-  out.wide = one('high', 'flat', 0.02, 0.97).title;
-  out.noSwing = one('high', null, 0).title;
-  out.reach = one('high', 'flat', 0.02, 0, (g) => { g.player.x = g.flight.x1 > 100 ? 20 : 180; }).title;
-  out.armedLate = one('high', 'flat', 1.0).r.timing;
-  out.open = one('high', 'flat', 0.02, 0.8).r.place; out.rival = one('high', 'flat', 0.02, 0).r.place;
-  out.openScore = one('high', 'flat', 0.02, 0.8).score; out.rivalScore = out.cleanScore;
-  out.same = JSON.stringify([1, 2, 3].map(() => one('fast', 'slice', 0.02, 0.5).score));
-  // The flights differ: peak height and time over the net.
+  out.tooLate = one('high', 'flat', null).title;
+  const w = one('high', null, 0).g; const t0 = w.flight.t; for (let i = 0; i < 3000; i++) w.update(1 / 60);
+  out.waits = w.choosing && w.flight.t === t0;
+  const soon = new SpinGame(() => {}, () => 0.5); soon.goOn(); soon.rivalHit('high'); soon.choose('flat'); out.soon = soon.hit('left') === false && !soon.pending;
+  const held = one('high', 'flat', null, 'left', 1).g; out.held = held.holding; held.hit('left'); held.update(1 / 60); out.heldClean = held.last.clean;
+  const pt = new SpinGame(() => {}, () => 0.5); pt.goOn(); pt.rivalHit('low'); pt.miss('X', 'Y'); for (let i = 0; i < 1200; i++) pt.update(1 / 60);
+  out.pointWaits = pt.phase === 'point'; pt.goOn(); out.pointGoes = pt.phase === 'ready';
+  out.open = one('high', 'flat', 0.02, 'left').r.place; out.rival = one('high', 'flat', 0.02).r.place;
+  out.openScore = one('high', 'flat', 0.02, 'left').score; out.rivalScore = out.cleanScore;
+  out.same = JSON.stringify([1, 2, 3].map(() => one('fast', 'slice', 0.02, 'left').score));
   out.peaks = {}; out.times = {};
   for (const s of ['flat', 'slice', 'loop']) {
-    const kind = { flat: 'high', slice: 'fast', loop: 'low' }[s];
-    const g = new SpinGame(() => {}, () => 0.5); g.rivalHit(kind); g.player.x = g.flight.x1;
-    while (g.phase === 'in') { if (g.due <= 0.02) g.swing(s); g.update(1 / 240); }
+    const g = new SpinGame(() => {}, () => 0.5, { game: 2 }); g.goOn(); g.rivalHit({ flat: 'high', slice: 'fast', loop: 'low' }[s]); g.choose(s);
+    while (g.phase === 'in') { if (g.due <= 0.02) g.hit('middle'); g.update(1 / 240); }
     let z = 0; out.times[s] = g.flight.T;
     while (g.phase === 'out') { g.update(1 / 240); z = Math.max(z, g.ball.z); }
     out.peaks[s] = Math.round(z);
   }
-  // Every objective can be finished, and rows break.
   const g = new SpinGame(() => {}, () => 0.5);
   g.track({ clean: true, shot: 'flat' }); g.breakRow(); out.rowBroken = g.goalN;
   g.track({ clean: true, shot: 'flat' }); const s0 = g.score; g.track({ clean: true, shot: 'flat' }); out.goalPays = g.score - s0;
@@ -57,9 +60,9 @@ RULES = r"""async () => {
   // Whole games by three kinds of player.
   const rnd = (seed) => () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
   const bots = {
-    sharp: (r) => ({ due: 0.03, read: 1, aim: 0.75 }),
-    casual: (r) => ({ due: (r() - 0.45) * 0.4, read: r() < 0.7, aim: 0.45 }),
-    masher: (r) => ({ due: 0.41 - r() * 0.3, read: r() < 0.33, aim: 0 }),
+    sharp: (r) => ({ due: 0.03, read: 1, open: 1 }),
+    casual: (r) => ({ due: (r() - 0.45) * 0.75, read: r() < 0.75, open: r() < 0.7 }),
+    masher: (r) => ({ due: 0.59 - r() * 0.3, read: 0, open: 0 }),
   };
   out.bots = {};
   for (const name in bots) {
@@ -67,12 +70,12 @@ RULES = r"""async () => {
     for (let k = 0; k < N; k++) {
       const r = rnd(77 + k * 131); const q = new SpinGame(() => {}, r); let plan = null, t = 0;
       while (q.phase !== 'over' && t < 900) {
+        if (q.waiting) q.goOn();
         if (q.phase === 'in' && !q.struck) {
           if (!plan) plan = bots[name](r);
-          const f = q.flight, to = f.x1 + (q.rival.x > 100 ? 1 : -1) * plan.aim * 32, d = to - q.player.x;
-          q.movePlayerTo(q.player.x + Math.sign(d) * Math.min(Math.abs(d), 2.5));
-          const best = Object.keys(READS[f.kind]).find((s) => READS[f.kind][s] === 'good');
-          if (q.due <= plan.due && !q.pending) q.swing(plan.read ? best : ['flat', 'slice', 'loop'][Math.floor(r() * 3)]);
+          const best = Object.keys(READS[q.flight.kind]).find((s) => READS[q.flight.kind][s] === 'good');
+          if (q.choosing) q.choose(plan.read ? best : ['flat', 'slice', 'loop'][Math.floor(r() * 3)]);
+          else if (q.shot && (q.holding || q.due <= plan.due) && !q.pending) q.hit(plan.open ? (q.rival.x > 100 ? 'left' : 'right') : ['left', 'middle', 'right'][Math.floor(r() * 3)]);
         } else plan = null;
         q.update(1 / 60); t += 1 / 60;
       }
@@ -95,8 +98,11 @@ def rules(browser, url):
     check("spin: the same return always scores the same", len(set(r["same"].strip("[]").split(","))) == 1, r["same"])
     check("spin: a wrong shot, mistimed, fails with its own reason", r["net"] == "INTO THE NET" and r["long"] == "LONG", [r["net"], r["long"]])
     check("spin: a wrong shot timed perfectly still goes over", r["badButClean"] is None)
-    check("spin: wide, no swing and out of reach are told apart", [r["wide"], r["noSwing"], r["reach"]] == ["WIDE", "NO SWING", "OUT OF REACH"], [r["wide"], r["noSwing"], r["reach"]])
-    check("spin: a shot chosen early and not timed is played late, not lost", r["armedLate"] == "late", r["armedLate"])
+    check("spin: the ball waits for a choice, however long", r["waits"])
+    check("spin: a tap far too soon costs nothing", r["soon"])
+    check("spin: the first balls wait at the perfect moment", r["held"] and r["heldClean"])
+    check("spin: an ended point waits for a tap", r["pointWaits"] and r["pointGoes"])
+    check("spin: never swinging loses the point as too late", r["tooLate"] == "TOO LATE", r["tooLate"])
     p, t = r["peaks"], r["times"]
     check("spin: the three shots fly differently", p["loop"] > p["slice"] + 20 and p["loop"] > p["flat"] + 20 and t["flat"] < t["slice"] < t["loop"], [p, t])
     check("spin: rows break, objectives pay and all can be finished", r["rowBroken"] == 0 and r["goalPays"] == 150 and all(r["goals"]), [r["rowBroken"], r["goalPays"], r["goals"]])
@@ -118,57 +124,51 @@ def phone(browser, url):
     d.screen("spin", 0.5)
     check("spin: one tap from the landing into play", d.ev("__court.S.game === null && !!__spin.spin.game"))
     d.shot("spin-ready")
-    cdp = ctx.new_cdp_session(d.pg)
     G = "__spin.spin.game"
-
-    def touch(kind, *pts):
-        cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [{"x": x, "y": y, "id": i} for x, y, i in pts]})
-
-    bar = {"flat": 65, "slice": 187, "loop": 310}
+    bar = [65, 187, 310]
+    tap = lambda i: d.pg.touchscreen.tap(bar[i], 775)
+    time.sleep(1.5)
+    check("spin: the opening card waits for a tap", d.ev(f"{G}.phase==='ready' && {G}.waiting"))
+    d.pg.touchscreen.tap(180, 300)
     seen = {}
-    d.ev("window.__log=[]; {const e=%s.emit; %s.emit=(t,a,i)=>{__log.push([t,a,i&&i.shot,i&&i.timing]); e(t,a,i)}}" % (G, G))
-    for kind, shot in [("high", "flat"), ("fast", "slice"), ("low", "loop")]:
+    for i, (kind, shot, side) in enumerate([("high", "flat", 0), ("fast", "slice", 1), ("low", "loop", 2)]):
+        d.wait(f"!{G}.waiting")
         d.ev(f"{G}.rivalHit('{kind}')")
-        # One thumb holds and steers while the other taps the shot.
-        x0 = d.ev(f"{G}.player.x")
-        touch("touchStart", (120, 420, 1))
-        for i in range(1, 7):
-            touch("touchMove", (120 + i * 4, 420, 1))
-        x1 = d.ev(f"{G}.player.x")
-        d.ev(f"{G}.movePlayerTo({G}.flight.x1 - 8)")
-        d.wait(f"{G}.due < 0.11")
-        touch("touchStart", (144, 420, 1), (bar[shot], 775, 2))
+        d.wait(f"{G}.choosing")
+        time.sleep(0.4)
+        d.shot(f"spin-choose-{kind}")
+        tap(i)
+        d.wait(f"{G}.shot && {G}.due < 0.7")
+        d.shot(f"spin-aim-{shot}")
+        d.wait(f"{G}.due < 0.1")
+        d.shot(f"spin-now-{shot}")
+        # The third ball is not held for the player, so make sure of the moment.
+        d.ev(f"{G}.flight.t = {G}.flight.T - 0.12")
+        tap(side)
         d.wait(f"{G}.phase==='out'", 3000)
-        time.sleep(0.12)
+        time.sleep(0.15)
         d.shot(f"spin-{shot}")
-        seen[shot] = [x1 > x0, d.ev(f"{G}.last.shot"), d.ev(f"{G}.last.fail")]
-        touch("touchEnd")
-    check("spin: two thumbs steer and play each of the three shots", all(v == [True, k, None] for k, v in seen.items()), seen)
-    # Choosing early: readied and shown, then played.
+        seen[shot] = d.ev(f"[{G}.last.shot,{G}.last.side,{G}.last.fail]")
+    check("spin: two taps play each shot to each side", seen == {"flat": ["flat", "left", None], "slice": ["slice", "middle", None], "loop": ["loop", "right", None]}, seen)
     d.ev(f"{G}.rivalHit('high')")
-    d.pg.touchscreen.tap(bar["loop"], 775)
-    d.wait(f"{G}.armed==='loop'")
-    d.shot("spin-armed")
-    # Pause holds the ball; resuming gives a breath first.
+    d.wait(f"{G}.choosing")
     d.tap("pause")
     d.screen("spinpaused", 0.5)
     d.shot("spin-paused")
-    t0 = d.ev(f"{G}.flight.t")
-    time.sleep(0.3)
-    check("spin: pause holds the point", d.ev(f"{G}.flight.t") == t0)
     d.tap("sound")
     d.wait("__court.S.overlayT>=1")
     d.tap("done")
     d.wait("__court.S.overlayT<=0")
     d.tap("resume")
-    d.screen("spin", 0.2)
-    check("spin: resuming waits a moment", d.ev(f"{G}.flight.t") == t0)
-    d.wait(f"{G}.phase==='out' || {G}.phase==='point'")
-    check("spin: the readied shot was played", d.ev(f"{G}.last.shot") == "loop", d.ev(f"{G}.last"))
-    d.ev(f"{G}.miss('INTO THE NET', 'FLAT ON A LOW BALL, EARLY')")
-    time.sleep(0.4)
+    d.screen("spin", 1.2)
+    check("spin: after a pause the ball is still waiting", d.ev(f"{G}.choosing"))
+    d.ev(f"{G}.miss('INTO THE NET', 'LOW BALL: TRY LOOP NEXT TIME')")
+    time.sleep(1.5)
     d.shot("spin-lost")
-    d.ev(f"{G}.you=3; {G}.them=0; {G}.over=false; {G}.endPoint(true,'WINNER!','CLEAN FLAT, RIVAL BEATEN')")
+    check("spin: a lost point stays up until tapped", d.ev(f"{G}.phase") == "point")
+    d.ev(f"{G}.you=3; {G}.them=0; {G}.over=false; {G}.endPoint(true,'WINNER!','THE RIVAL COULD NOT REACH IT')")
+    time.sleep(0.9)
+    d.pg.touchscreen.tap(180, 300)
     d.screen("spinover", 0.6, 8000)
     d.shot("spin-over")
     score = d.ev(f"{G}.score")
@@ -202,19 +202,18 @@ def keys(browser, url):
         d.click("spin")
         d.screen("spin", 0.4)
         G = "__spin.spin.game"
+        d.shot(f"spin-card-{w}")
+        d.pg.keyboard.press("Space")
         d.ev(f"{G}.rivalHit('low')")
-        x0 = d.ev(f"{G}.player.x")
-        d.pg.keyboard.down("ArrowRight")
-        time.sleep(0.15)
-        d.pg.keyboard.up("ArrowRight")
-        moved = d.ev(f"{G}.player.x") > x0
-        d.ev(f"{G}.movePlayerTo({G}.flight.x1)")
-        d.wait(f"{G}.due < 0.4")
-        d.shot(f"spin-{w}")
-        d.wait(f"{G}.due < 0.1")
+        d.wait(f"{G}.choosing")
+        d.shot(f"spin-choose-{w}")
         d.pg.keyboard.press("3")
+        d.wait(f"{G}.shot && {G}.due < 0.05")
+        d.shot(f"spin-{w}")
+        d.pg.keyboard.press("ArrowLeft")
         d.wait(f"{G}.phase==='out'", 3000)
-        check(f"spin: arrow keys move and 3 plays a loop ({name})", moved and d.ev(f"{G}.last.shot") == "loop")
+        last = d.ev(f"[{G}.last.shot,{G}.last.side,{G}.last.clean]")
+        check(f"spin: 3 picks a loop and Left hits it left ({name})", last == ["loop", "left", True], last)
         d.pg.keyboard.press("Escape")
         d.screen("spinpaused", 0.3)
         check(f"no console errors (spin, {name})", not d.errors, d.errors[:3])
@@ -226,16 +225,12 @@ if __name__ == "__main__":
     url = f"http://127.0.0.1:{srv.server_address[1]}/?debug=1&look=0"
     if e2e.SHOTS:
         e2e.SHOTS.mkdir(parents=True, exist_ok=True)
+    # Name parts after the folder to run only those.
+    parts = {"rules": rules, "phone": phone, "keys": keys}
     with sync_playwright() as p:
         browser = p.chromium.launch(channel="chrome", headless=True)
-        try:
-            # Name parts after the folder to run only those (rules, phone, keys).
-            parts = {"rules": rules, "phone": phone, "keys": keys}
-            for part in [parts[n] for n in sys.argv[2:] or parts]:
-                part(browser, url)
-        finally:
-            browser.close()
-            srv.shutdown()
-    failed = [r for r in e2e.results if not r[1]]
-    print(f"\n{len(e2e.results) - len(failed)} passed, {len(failed)} failed")
-    sys.exit(1 if failed else 0)
+        for part in [parts[n] for n in sys.argv[2:] or parts]:
+            part(browser, url)
+        failed = [r for r in e2e.results if not r[1]]
+        print(f"\n{len(e2e.results) - len(failed)} passed, {len(failed)} failed", flush=True)
+        os._exit(1 if failed else 0)  # closing Chrome can hang; ending the process takes it along
